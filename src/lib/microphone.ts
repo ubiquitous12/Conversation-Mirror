@@ -159,7 +159,7 @@ export class MicrophoneCapture {
     return this.recording;
   }
 
-  async start(): Promise<void> {
+  async start(): Promise<{ sampleRate: number }> {
     if (this.recording) {
       throw new MicrophoneError(
         "already_recording",
@@ -221,6 +221,7 @@ export class MicrophoneCapture {
 
       gain.connect(audioContext.destination);
       this.recording = true;
+      return { sampleRate: audioContext.sampleRate };
     } catch (error) {
       this.cleanup();
       throw mapGetUserMediaError(error);

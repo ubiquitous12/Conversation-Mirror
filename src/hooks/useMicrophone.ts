@@ -1,11 +1,13 @@
 "use client";
 
+import { DeepgramClient } from "@deepgram/sdk";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   MicrophoneCapture,
   MicrophoneError,
 } from "../lib/microphone";
-import type { ServerMessage, ServerTranscriptMessage } from "../lib/live-messages";
+import { speakerFromUnknown } from "../lib/transcript-speaker";
+import type { ServerTranscriptMessage } from "../lib/live-messages";
 
 export type ConversationStatus = "Idle" | "Listening" | "Stopped";
 
@@ -14,6 +16,10 @@ export type TranscriptLine = {
   speaker: string | null;
   text: string;
 };
+
+type DeepgramLiveSocket = Awaited<
+  ReturnType<DeepgramClient["listen"]["v2"]["connect"]>
+>;
 
 function formatMicrophoneError(error: MicrophoneError): string {
   switch (error.code) {
@@ -30,41 +36,62 @@ function formatMicrophoneError(error: MicrophoneError): string {
   }
 }
 
-function liveSocketUrl(): string {
-  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return `${protocol}//${window.location.host}/api/live`;
+function formatStartError(error: unknown): string {
+  if (error instanceof MicrophoneError) {
+    return formatMicrophoneError(error);
+  }
+
+  if (error instanceof Error && error.message) {
+    return error.message;
+  }
+
+  return "Failed to start recording.";
 }
 
 function formatSpeaker(speaker: number | null): string | null {
   return speaker == null ? null : `Speaker ${speaker}`;
 }
 
-function waitForSocketOpen(socket: WebSocket): Promise<void> {
-  if (socket.readyState === WebSocket.OPEN) {
-    return Promise.resolve();
+type DeepgramBrowserAuth =
+  | { accessToken: string; apiKey?: undefined }
+  | { apiKey: string; accessToken?: undefined };
+
+async function fetchDeepgramBrowserAuth(): Promise<DeepgramBrowserAuth> {
+  const response = await fetch("/api/deepgram-token", { method: "POST" });
+  let payload: { accessToken?: string; apiKey?: string; error?: string } = {};
+
+  try {
+    payload = (await response.json()) as {
+      accessToken?: string;
+      apiKey?: string;
+      error?: string;
+    };
+  } catch {
+    payload = {};
   }
 
-  return new Promise((resolve, reject) => {
-    const onOpen = () => {
-      cleanup();
-      resolve();
-    };
-    const onError = () => {
-      cleanup();
-      reject(new Error("Could not connect to the transcription server."));
-    };
-    const cleanup = () => {
-      socket.removeEventListener("open", onOpen);
-      socket.removeEventListener("error", onError);
-    };
-    socket.addEventListener("open", onOpen);
-    socket.addEventListener("error", onError);
-  });
+  if (!response.ok) {
+    throw new Error(
+      payload.error || "Could not get a transcription token from the server.",
+    );
+  }
+
+  if (payload.accessToken) {
+    return { accessToken: payload.accessToken };
+  }
+
+  if (payload.apiKey) {
+    return { apiKey: payload.apiKey };
+  }
+
+  throw new Error(
+    payload.error || "Could not get a transcription token from the server.",
+  );
 }
 
 export function useMicrophone() {
   const captureRef = useRef<MicrophoneCapture | null>(null);
-  const socketRef = useRef<WebSocket | null>(null);
+  const connectionRef = useRef<DeepgramLiveSocket | null>(null);
   const readyRef = useRef(false);
   const pendingAudioRef = useRef<ArrayBufferLike[]>([]);
   const stopRequestedRef = useRef(false);
@@ -106,54 +133,46 @@ export function useMicrophone() {
     setInterimLine(line);
   }, []);
 
-  const closeSocket = useCallback(() => {
+  const closeConnection = useCallback(() => {
     readyRef.current = false;
     pendingAudioRef.current = [];
-    const socket = socketRef.current;
-    socketRef.current = null;
-    if (!socket) {
+    const connection = connectionRef.current;
+    connectionRef.current = null;
+    if (!connection) {
       return;
     }
-    socket.onopen = null;
-    socket.onmessage = null;
-    socket.onerror = null;
-    socket.onclose = null;
-    if (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING) {
-      socket.close();
+
+    try {
+      connection.sendCloseStream({ type: "CloseStream" });
+    } catch {
+      // Connection may already be closed.
+    }
+
+    try {
+      connection.close();
+    } catch {
+      // Connection may already be closed.
     }
   }, []);
 
   useEffect(() => {
     const capture = new MicrophoneCapture({
-      onReady: ({ sampleRate }) => {
-        const socket = socketRef.current;
-        if (!socket || socket.readyState !== WebSocket.OPEN) {
-          return;
-        }
-        socket.send(
-          JSON.stringify({
-            type: "audio-start",
-            sampleRate,
-            encoding: "linear16",
-          }),
-        );
-      },
       onPcmChunk: (chunk) => {
-        const socket = socketRef.current;
-        if (!socket || socket.readyState !== WebSocket.OPEN) {
+        const connection = connectionRef.current;
+        if (!connection) {
           return;
         }
         if (!readyRef.current) {
           pendingAudioRef.current.push(chunk);
           return;
         }
-        socket.send(chunk);
+        connection.sendMedia(new Uint8Array(chunk));
       },
       onError: (error) => {
         setErrorMessage(formatMicrophoneError(error));
         setStatus("Stopped");
         captureRef.current?.stop();
-        closeSocket();
+        closeConnection();
       },
     });
 
@@ -163,9 +182,9 @@ export function useMicrophone() {
       stopRequestedRef.current = true;
       capture.stop();
       captureRef.current = null;
-      closeSocket();
+      closeConnection();
     };
-  }, [closeSocket]);
+  }, [closeConnection]);
 
   const start = useCallback(async () => {
     const capture = captureRef.current;
@@ -190,92 +209,116 @@ export function useMicrophone() {
     readyRef.current = false;
     pendingAudioRef.current = [];
 
-    const socket = new WebSocket(liveSocketUrl());
-    socket.binaryType = "arraybuffer";
-    socketRef.current = socket;
+    try {
+      const { sampleRate } = await capture.start();
+      const auth = await fetchDeepgramBrowserAuth();
 
-    socket.onmessage = (event) => {
-      if (typeof event.data !== "string") {
+      if (stopRequestedRef.current) {
+        capture.stop();
         return;
       }
 
-      let message: ServerMessage;
-      try {
-        message = JSON.parse(event.data) as ServerMessage;
-      } catch {
-        return;
-      }
+      const client = new DeepgramClient({
+        ...(auth.accessToken
+          ? { accessToken: auth.accessToken }
+          : { apiKey: auth.apiKey }),
+        reconnect: false,
+      });
 
-      if (message.type === "ready") {
-        readyRef.current = true;
-        for (const chunk of pendingAudioRef.current) {
-          socket.send(chunk);
+      const connection = await client.listen.v2.connect({
+        model: "flux-general-en",
+        encoding: "linear16",
+        sample_rate: sampleRate,
+        Authorization: auth.accessToken
+          ? `Bearer ${auth.accessToken}`
+          : `Token ${auth.apiKey}`,
+      });
+
+      connectionRef.current = connection;
+
+      connection.on("message", (message) => {
+        if (stopRequestedRef.current) {
+          return;
         }
-        pendingAudioRef.current = [];
-        return;
-      }
 
-      if (message.type === "error") {
-        setErrorMessage(message.message);
+        if (message.type === "Error") {
+          setErrorMessage(
+            message.description || message.code || "Deepgram reported a fatal error.",
+          );
+          setStatus("Stopped");
+          captureRef.current?.stop();
+          closeConnection();
+          return;
+        }
+
+        if (message.type !== "TurnInfo") {
+          return;
+        }
+
+        const text = message.transcript?.trim();
+        if (!text) {
+          return;
+        }
+
+        applyTranscript({
+          type: "transcript",
+          id: `turn-${message.turn_index}`,
+          text,
+          isFinal: message.event === "EndOfTurn",
+          speaker: speakerFromUnknown(message),
+        });
+      });
+
+      connection.on("error", (error) => {
+        if (stopRequestedRef.current) {
+          return;
+        }
+        setErrorMessage(error.message || "Lost the connection to the transcription server.");
         setStatus("Stopped");
         captureRef.current?.stop();
-        closeSocket();
-        return;
-      }
+        closeConnection();
+      });
 
-      if (message.type === "transcript") {
-        applyTranscript(message);
-      }
-    };
+      connection.on("close", () => {
+        if (stopRequestedRef.current) {
+          return;
+        }
+        captureRef.current?.stop();
+        connectionRef.current = null;
+        readyRef.current = false;
+        setStatus((current) => (current === "Listening" ? "Stopped" : current));
+      });
 
-    socket.onerror = () => {
+      connection.connect();
+      await connection.waitForOpen();
+
       if (stopRequestedRef.current) {
+        capture.stop();
+        closeConnection();
         return;
       }
-      setErrorMessage("Lost the connection to the transcription server.");
-      setStatus("Stopped");
-      captureRef.current?.stop();
-      closeSocket();
-    };
 
-    socket.onclose = () => {
-      if (stopRequestedRef.current) {
-        return;
+      readyRef.current = true;
+      for (const chunk of pendingAudioRef.current) {
+        connection.sendMedia(new Uint8Array(chunk));
       }
-      captureRef.current?.stop();
-      socketRef.current = null;
-      readyRef.current = false;
-      setStatus((current) => (current === "Listening" ? "Stopped" : current));
-    };
-
-    try {
-      await waitForSocketOpen(socket);
-      await capture.start();
+      pendingAudioRef.current = [];
       setStatus("Listening");
     } catch (error) {
       capture.stop();
-      closeSocket();
-
-      const micError =
-        error instanceof MicrophoneError
-          ? error
-          : new MicrophoneError(
-              "unknown",
-              error instanceof Error ? error.message : "Failed to start recording.",
-            );
-
-      setErrorMessage(formatMicrophoneError(micError));
+      closeConnection();
+      setErrorMessage(formatStartError(error));
       setStatus("Stopped");
     } finally {
       setIsStarting(false);
     }
-  }, [applyTranscript, closeSocket, isStarting]);
+  }, [applyTranscript, closeConnection, isStarting]);
 
   const stop = useCallback(() => {
     const capture = captureRef.current;
     stopRequestedRef.current = true;
     const wasRecording = capture?.stop() ?? false;
-    closeSocket();
+    closeConnection();
 
     if (!wasRecording && status !== "Listening") {
       return;
@@ -283,7 +326,7 @@ export function useMicrophone() {
 
     setErrorMessage(null);
     setStatus("Stopped");
-  }, [closeSocket, status]);
+  }, [closeConnection, status]);
 
   return {
     status,
